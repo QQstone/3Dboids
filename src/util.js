@@ -1,4 +1,4 @@
-const THREE = require('three')
+import * as THREE from 'three'
 import Box from './box'
 
 var sphereCastDirections = []

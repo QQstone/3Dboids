@@ -1,4 +1,4 @@
-const THREE = require('three')
+import * as THREE from 'three'
 import {utils} from './util'
 
 const minSpeed = 1
@@ -59,7 +59,7 @@ export default class Boid {
 
     var geometry = new THREE.ConeGeometry(5, 10, 8)
     // rotate the geometry, because the face used by lookAt is not the cone's "tip"
-    geometry.rotateX(THREE.Math.degToRad(90));
+    geometry.rotateX(THREE.MathUtils.degToRad(90));
 
     var mesh = new THREE.Group();
     var lineMaterial = new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.5 });
@@ -120,7 +120,10 @@ export default class Boid {
 
     // avoid collisions with world obstacles
     var originPoint = this.mesh.position.clone();
-    var localVertex = this.geometry.vertices[0].clone()
+    //var localVertex = this.geometry.vertices[0].clone()
+    const positionAttribute = this.geometry.attributes.position;
+    const localVertex = new THREE.Vector3();
+    localVertex.fromBufferAttribute(positionAttribute, 0);
     var globalVertex = localVertex.applyMatrix4(this.mesh.matrix);
     var directionVector = globalVertex.sub(this.mesh.position);
     var raycaster = new THREE.Raycaster(originPoint, directionVector.clone().normalize(), 0, visionRange);

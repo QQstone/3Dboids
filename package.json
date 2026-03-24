@@ -1,19 +1,19 @@
 {
-  "name": "code-doodle-2",
-  "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "name": "3dboids",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
   "scripts": {
-    "start": "parcel index.html",
-    "dist": "parcel build index.html -d docs --public-url /boids/",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "deploy": "npm run build && gh-pages -d dist"
   },
-  "author": "",
-  "license": "MIT",
   "devDependencies": {
-    "parcel-bundler": "^1.12.3"
+    "gh-pages": "^6.3.0",
+    "vite": "^8.0.1"
   },
   "dependencies": {
-    "three": "^0.108.0"
+    "three": "^0.183.2"
   }
 }

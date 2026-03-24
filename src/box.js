@@ -1,4 +1,4 @@
-var THREE = require('three')
+import * as THREE from 'three'
 
 export default class Box {
   constructor(width = 100, height = 100, depth = 100, color = 0xffffff) {

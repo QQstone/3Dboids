@@ -1,4 +1,4 @@
-var THREE = require('three')
+import * as THREE from 'three'
 import Boid from './boid';
 
 export default class BoidManager {

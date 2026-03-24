@@ -2,11 +2,11 @@
  * 1 unit = 1 cm
  */
 
-var THREE = require('three')
-import { OrbitControls } from './lib/controls/OrbitControls';
-import { RenderPass } from './lib/postprocessing/RenderPass';
-import { ShaderPass } from './lib/postprocessing/ShaderPass';
-import { EffectComposer } from './lib/postprocessing/EffectComposer';
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { DepthLimitedBlurShader } from './lib/shaders/DepthLimitedBlurShader';
 import { GlitchPass } from './lib/shaders/GlitchPass';
 import BoidManager from './src/boidManager';
