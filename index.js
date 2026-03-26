@@ -38,7 +38,7 @@ function init() {
   controls.maxPolarAngle = Math.PI / 2;
 
   // WORLD OBSTACLES
-  var hasObstacles = true
+  var hasObstacles = false
   if (hasObstacles) {
     utils.addObstacle(obstacles, scene, 50, 50, 50, 0xFFFFFF, 200, 200, 200)
     utils.addObstacle(obstacles, scene, 50, 100, 50, 0xFFFFFF, 100, 100, -200)
@@ -80,8 +80,8 @@ function init() {
   // CLOCK
   clock = new THREE.Clock();
 
-  var axesHelper = new THREE.AxesHelper(50);
-  scene.add(axesHelper);
+  //var axesHelper = new THREE.AxesHelper(50);
+  //scene.add(axesHelper);
 
   // COMPOSER + PASSES
   composer = new EffectComposer(renderer)

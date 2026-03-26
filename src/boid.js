@@ -1,8 +1,8 @@
 import * as THREE from 'three'
-import {utils} from './util'
+import { utils } from './util'
 
 const minSpeed = 1
-const maxSpeed = 5
+const maxSpeed = 6
 
 const numSamplesForSmoothing = 20
 
@@ -24,82 +24,99 @@ const clamp = function (it, min, max) {
 };
 
 export default class Boid {
-  constructor(scene, target, position, quaternion, colour, followTarget = false) {
+  constructor(scene, target, position, quaternion, colour, followTarget = false, boidTemplate, instanceIndex, instancedMeshes) {
     this.scene = scene
-    const { mesh, geometry } = this.getBoid(position, quaternion, colour)
-    this.mesh = mesh
-    this.geometry = geometry
     this.target = target
+    this.instanceIndex = instanceIndex // 记录自己是第几个实例
+    this.position = position?position:new THREE.Vector3(0, 0, 0)
 
-    // re-usable acceleration vector
-    this.acceleration = new THREE.Vector3();
+    // 【核心修改】不再创建新的 Mesh，而是引用传入的 InstancedMesh 组
+    // 我们创建一个虚拟的 Group 只是为了方便统一获取 position/quaternion (虽然实际渲染不靠它)
+    // 或者更彻底一点：Boid 类不再持有 mesh 对象用于渲染，只持有数据引用
+    // 但为了兼容你原有的 update 逻辑 (this.mesh.position, this.mesh.lookAt)，
+    // 我们创建一个 "Dummy Object" 来存储单个 Boid 的变换数据，
+    // 然后在 update 结束时，将数据同步回 InstancedMesh。
 
-    // velocity is speed in a given direction, and in the update method we'll
-    // compute an acceleration that will change the velocity
+    this.dummy = new THREE.Object3D();
+    this.dummy.position.copy(this.position);
+    if (quaternion)
+      this.dummy.quaternion.copy(quaternion);
+
+    // 为了兼容原有代码中 this.mesh 的调用，我们将 dummy 伪装成 mesh
+    // 注意：这个 mesh 不会被添加到 scene 中，也不会被 renderer 渲染
+    // 真正的渲染由 instancedMeshes 完成
+    this.mesh = this.dummy;
+
+    // 存储对 InstancedMesh 数组的引用，以便更新矩阵和颜色
+    this.instancedMeshes = instancedMeshes;
+
+    // 初始化颜色 (立即更新到 InstancedMesh)
+    if (colour !== null) {
+      this.setColor(colour);
+    }
+
     this.velocity = new THREE.Vector3((Math.random() - 0.5) * 2, (Math.random() - 0.5) * 2, (Math.random() - 0.5) * 2);
-
-    // whether this boid will follow the target
     this.followTarget = followTarget;
+    this.acceleration = new THREE.Vector3();
+    this.velocitySamples = [];
+    this.wanderTarget = new THREE.Vector3(this.position.x, this.position.y, 300);
 
-    // remember the last however many velocities so we can smooth the heading of the boid
-    this.velocitySamples = []
+    this.debug = false;
+    this.counter = 0;
+    this.wanderCounter = 0;
+    this.arrows = [];
 
-    this.wanderTarget = new THREE.Vector3(mesh.position.x, mesh.position.y, 300)
-
-    this.debug = false
-    this.counter = 0
-    this.wanderCounter = 0
-    this.arrows = []
+    // 【重要】关于 Geometry 的兼容性
+    // 原有代码中 update() 方法用到了 this.geometry 来做射线检测 (Raycaster)
+    // InstancedMesh 没有直接的 "单个 geometry" 概念，它是共享的。
+    // 我们从模板中提取第一个 Mesh 的 geometry 用于射线检测逻辑
+    this.geometry = null;
+    if (boidTemplate) {
+      boidTemplate.traverse((child) => {
+        if (child.isMesh && !this.geometry) {
+          this.geometry = child.geometry;
+        }
+      });
+    }
   }
 
-  getBoid(position = new THREE.Vector3(0, 0, 0), quaternion = null, color = 0x156289) {
-    if (color === null) {
-      color = 0x156289
+  // 设置实例颜色
+  setColor(colorVal) {
+    const color = new THREE.Color(colorVal);
+    if (this.instancedMeshes) {
+      this.instancedMeshes.forEach(imesh => {
+        imesh.setColorAt(this.instanceIndex, color);
+      });
+      // 标记颜色需要更新
+      // 注意：如果在每一帧都变色，需要在 animate 循环中调用 imesh.instanceColor.needsUpdate = true
+      // 如果颜色不变，这里调用一次即可。如果颜色会变，建议在外部统一管理 needsUpdate
     }
-
-    var geometry = new THREE.ConeGeometry(5, 10, 8)
-    // rotate the geometry, because the face used by lookAt is not the cone's "tip"
-    geometry.rotateX(THREE.MathUtils.degToRad(90));
-
-    var mesh = new THREE.Group();
-    var lineMaterial = new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.5 });
-    var meshMaterial = new THREE.MeshPhongMaterial({ color, emissive: 0x072534, side: THREE.DoubleSide, flatShading: true });
-    mesh.add(new THREE.LineSegments(new THREE.WireframeGeometry(geometry), lineMaterial));
-    mesh.add(new THREE.Mesh(geometry, meshMaterial));
-
-    mesh.position.copy(position)
-    if (quaternion) {
-      mesh.quaternion.copy(quaternion)
-    }
-
-    return { mesh, geometry }
   }
 
-  /**
-   * The boid will update its "steer vector" based on:
-   * - Collision Avoidance: avoid collisions with nearby flockmates (and other obstacles)
-   * - Velocity Matching: attempt to match velocity with nearby flockmates
-   * - Flock Centering: attempt to stay close to nearby flockmates
-   *
-   * Alternative definitions for the above terms are:
-   * - separation: steer to avoid crowding local flockmates
-   * - alignment: steer towards the average heading of local flockmates
-   * - cohesion: steer to move towards the average position (center of mass) of local flockmates
-   */
+  // 同步数据到 GPU (必须在每一帧 update 后调用)
+  updateInstanceMatrix() {
+    if (!this.instancedMeshes)
+      return;
+
+    // 更新 dummy 的矩阵
+    this.dummy.updateMatrix();
+
+    // 将 dummy 的矩阵应用到所有相关的 InstancedMesh 中
+    this.instancedMeshes.forEach(imesh => {
+      imesh.setMatrixAt(this.instanceIndex, this.dummy.matrix);
+    });
+  }
+
+  // --- 以下业务逻辑 (update, seek, separation 等) 基本保持不变 ---
+  // 因为它们操作的是 this.mesh (现在是 dummy object)，逻辑完全通用
+
   update(delta, neighbours, obstacles) {
+    // ... (原有逻辑完全不变，因为 this.mesh.position 和 this.mesh.lookAt 依然有效) ...
     this.counter++
     this.wanderCounter++
 
-    // fly towards the target
     if (this.target && this.followTarget) {
-
-      // var pos = this.target.position.clone()
-      // pos.sub(this.mesh.position);
-      // var accelerationTowardsTarget = this.steerTowards(pos).multiplyScalar(maxForceSeek);
-
       var accelerationTowardsTarget = this.seek(delta, this.target.position)
-
-      // "flee" would use sub
       this.acceleration.add(accelerationTowardsTarget)
     } else {
       if (this.mesh.position.distanceTo(origin) > boundaryRadius) {
@@ -109,114 +126,98 @@ export default class Boid {
       }
     }
 
-    // steering behaviour: alignment
     this.acceleration.add(this.alignment(delta, neighbours).multiplyScalar(alignmentWeight))
-
-    // steering behaviour: cohesion
     this.acceleration.add(this.cohesion(delta, neighbours).multiplyScalar(cohesionWeight))
-
-    // steering behaviour: separation
     this.acceleration.add(this.separation(delta, neighbours).multiplyScalar(separationWeight))
 
-    // avoid collisions with world obstacles
-    var originPoint = this.mesh.position.clone();
-    //var localVertex = this.geometry.vertices[0].clone()
-    const positionAttribute = this.geometry.attributes.position;
-    const localVertex = new THREE.Vector3();
-    localVertex.fromBufferAttribute(positionAttribute, 0);
-    var globalVertex = localVertex.applyMatrix4(this.mesh.matrix);
-    var directionVector = globalVertex.sub(this.mesh.position);
-    var raycaster = new THREE.Raycaster(originPoint, directionVector.clone().normalize(), 0, visionRange);
+    // 射线检测逻辑 (依赖 this.geometry 和 this.mesh.matrix)
+    // 注意：this.mesh.matrix 现在是 dummy 的矩阵，它是最新的，所以射线检测依然准确
+    if (this.geometry) {
+      var originPoint = this.mesh.position.clone();
+      const positionAttribute = this.geometry.attributes.position;
 
-    if (this.debug) {
-      const arrow = new THREE.ArrowHelper(raycaster.ray.direction, raycaster.ray.origin, 50, 0xff0000)
-      if (this.counter % 50 === 0) {
-        arrow.name = Math.random().toString(36).substring(2, 15)
-        this.arrows.push(arrow)
-        this.scene.add(arrow);
-        if (this.arrows.length > 3) {
-          var toBeRemoved = this.arrows.shift()
-          this.scene.remove(this.scene.getObjectByName(toBeRemoved.name))
+      if (positionAttribute && positionAttribute.count > 0) {
+        const localVertex = new THREE.Vector3();
+        localVertex.fromBufferAttribute(positionAttribute, 0);
+
+        // 应用 dummy 的矩阵来计算世界坐标顶点
+        var globalVertex = localVertex.applyMatrix4(this.mesh.matrix);
+        var directionVector = globalVertex.sub(this.mesh.position);
+        var raycaster = new THREE.Raycaster(originPoint, directionVector.clone().normalize(), 0, visionRange);
+
+        // ... (调试箭头逻辑略，如果需要调试，箭头需要加到 scene，这会增加 DrawCall，建议生产环境关闭) ...
+        if (this.debug) {
+          // 调试代码保持原样，但要注意性能
+          const arrow = new THREE.ArrowHelper(raycaster.ray.direction, raycaster.ray.origin, 50, 0xff0000)
+          if (this.counter % 50 === 0) {
+            arrow.name = Math.random().toString(36).substring(2, 15)
+            this.arrows.push(arrow)
+            this.scene.add(arrow);
+            if (this.arrows.length > 3) {
+              var toBeRemoved = this.arrows.shift()
+              this.scene.remove(this.scene.getObjectByName(toBeRemoved.name))
+            }
+          }
         }
-      }
-    }
 
-    // obstacle meshes are Group, and the first child is the mesh we want to ray-trace
-    var collisionResults = raycaster.intersectObjects(obstacles.map(o => o.mesh.children[0]));
-    if (collisionResults.length > 0) {
-      // flee from the object
-      // var seek = this.seek(delta, collisionResults[0].point)
-      // this.acceleration.add(seek.negate().multiplyScalar(100))
+        const obstacleMeshes = obstacles.map(o => {
+          return (o.mesh && o.mesh.children && o.mesh.children[0]) ? o.mesh.children[0] : o.mesh;
+        }).filter(m => m !== undefined);
 
-      // gently dodge object
-      for (var i = 0; i < utils.sphereCastDirections.length; i++) {
-        const direction = utils.sphereCastDirections[i]
-        raycaster = new THREE.Raycaster(originPoint, direction, 0, visionRange);
-        var spectrumCollision = raycaster.intersectObject(collisionResults[0].object)
-        if (spectrumCollision.length === 0) {
-          this.acceleration.add(direction.clone().multiplyScalar(100))
-          break
+        var collisionResults = raycaster.intersectObjects(obstacleMeshes);
+
+        if (collisionResults.length > 0) {
+          for (var i = 0; i < utils.sphereCastDirections.length; i++) {
+            const direction = utils.sphereCastDirections[i]
+            raycaster = new THREE.Raycaster(originPoint, direction, 0, visionRange);
+            var spectrumCollision = raycaster.intersectObject(collisionResults[0].object)
+            if (spectrumCollision.length === 0) {
+              this.acceleration.add(direction.clone().multiplyScalar(100))
+              break
+            }
+          }
         }
       }
     }
 
     this.applyAcceleration(delta)
-
     this.lookWhereGoing()
+
+    // 【新增关键步骤】将计算好的位置/旋转同步到 InstancedMesh
+    this.updateInstanceMatrix();
   }
 
   applyAcceleration(delta) {
     this.velocity.add(this.acceleration);
-    this.acceleration.set(0, 0, 0); // reset
+    this.acceleration.set(0, 0, 0);
     this.velocity.clampLength(minSpeed, maxSpeed)
     this.mesh.position.add(this.velocity)
   }
 
-  /**
-   * Once the boid reaches a stationary target, and the target doesn't change, it will flip/flop on the spot.
-   * That's because the old velocity is retained.
-   * @param {*} delta
-   * @param {*} target
-   */
   seek(delta, target) {
     var steerVector = target.clone().sub(this.mesh.position);
     steerVector.normalize()
     steerVector.multiplyScalar(maxSpeed)
     steerVector.sub(this.velocity);
-
     var maxForce = delta * 5
     steerVector.clampLength(0, maxForce)
     return steerVector
   }
 
-  /**
-   * From the paper:
-   * Collision Avoidance: avoid collisions with nearby flockmates (aka separation)
-   *
-   * Simply look at each neighbour, and if it's within a defined small distance (say 100 units),
-   * then move it as far away again as it already is. This is done by subtracting from a vector
-   * "steerVector" (initialised to zero) the displacement of each neighbour which is nearby.
-   */
   separation(delta, neighbours, range = 30) {
-
     const steerVector = new THREE.Vector3();
-
     var neighbourInRangeCount = 0
-
     neighbours.forEach(neighbour => {
-
-      // skip same object
-      if (neighbour.mesh.id === this.mesh.id) return;
-
+      if (neighbour.instanceIndex === this.instanceIndex)
+        return; // 比较索引而不是 mesh.id
       const distance = neighbour.mesh.position.distanceTo(this.mesh.position)
       if (distance <= range) {
         var diff = this.mesh.position.clone().sub(neighbour.mesh.position)
-        diff.divideScalar(distance) // weight by distance
+        diff.divideScalar(distance)
         steerVector.add(diff);
         neighbourInRangeCount++;
       }
     })
-
     if (neighbourInRangeCount !== 0) {
       steerVector.divideScalar(neighbourInRangeCount)
       steerVector.normalize()
@@ -224,73 +225,47 @@ export default class Boid {
       var maxForce = delta * 5
       steerVector.clampLength(0, maxForce);
     }
-
     return steerVector;
   }
 
-  /**
-   * Produces a steering force that keeps a boid's heading aligned with its neighbours.
-   * (average velocity)
-   *
-   * @param {*} neighbours
-   */
   alignment(delta, neighbours, range = 50) {
     let steerVector = new THREE.Vector3();
     const averageDirection = new THREE.Vector3();
-
     var neighboursInRangeCount = 0;
-
     neighbours.forEach(neighbour => {
-
-      // skip same object
-      if (neighbour.mesh.id === this.mesh.id) return;
-
+      if (neighbour.instanceIndex === this.instanceIndex)
+        return;
       const distance = neighbour.mesh.position.distanceTo(this.mesh.position)
       if (distance <= range) {
         neighboursInRangeCount++
         averageDirection.add(neighbour.velocity.clone());
       }
     })
-
     if (neighboursInRangeCount > 0) {
       averageDirection.divideScalar(neighboursInRangeCount);
       averageDirection.normalize()
       averageDirection.multiplyScalar(maxSpeed)
-
       steerVector = averageDirection.sub(this.velocity)
       var maxForce = delta * 5
       steerVector.clampLength(0, maxForce)
     }
-
     return steerVector;
   }
 
-  /**
-   * Produces a steering force that moves a boid toward the average position of its neighbours.
-   *
-   * @param {*} neighbours
-   */
   cohesion(delta, neighbours, range = 50) {
     const centreOfMass = new THREE.Vector3();
-
     var neighboursInRangeCount = 0;
-
     neighbours.forEach(neighbour => {
-
-      // skip same object
-      if (neighbour.mesh.id === this.mesh.id) return;
-
+      if (neighbour.instanceIndex === this.instanceIndex)
+        return;
       const distance = neighbour.mesh.position.distanceTo(this.mesh.position)
       if (distance <= range) {
         neighboursInRangeCount++
         centreOfMass.add(neighbour.mesh.position)
       }
     })
-
     if (neighboursInRangeCount > 0) {
       centreOfMass.divideScalar(neighboursInRangeCount);
-
-      // "seek" the centre of mass
       return this.seek(delta, centreOfMass)
     } else {
       return new THREE.Vector3()
@@ -300,18 +275,16 @@ export default class Boid {
   rndCoord(range = 295) {
     return (Math.random() - 0.5) * range * 2
   }
-  wander(delta) {
 
+  wander(delta) {
     var distance = this.mesh.position.distanceTo(this.wanderTarget)
     if (distance < 5) {
-      // when we reach the target, set a new random target
       this.wanderTarget = new THREE.Vector3(this.rndCoord(), this.rndCoord(), this.rndCoord())
       this.wanderCounter = 0
     } else if (this.wanderCounter > 500) {
       this.wanderTarget = new THREE.Vector3(this.rndCoord(), this.rndCoord(), this.rndCoord())
       this.wanderCounter = 0
     }
-
     return this.seek(delta, this.wanderTarget)
   }
 
@@ -321,7 +294,6 @@ export default class Boid {
       if (this.velocitySamples.length == numSamplesForSmoothing) {
         this.velocitySamples.shift();
       }
-
       this.velocitySamples.push(this.velocity.clone());
       direction.set(0, 0, 0);
       this.velocitySamples.forEach(sample => {
@@ -329,8 +301,8 @@ export default class Boid {
       })
       direction.divideScalar(this.velocitySamples.length)
     }
-
     direction.add(this.mesh.position);
     this.mesh.lookAt(direction)
   }
+
 }
